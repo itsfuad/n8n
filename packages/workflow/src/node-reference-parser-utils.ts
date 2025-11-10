@@ -140,7 +140,17 @@ function convertToUniqueJsDotName(nodeName: string, allNodeNames: string[]) {
 	// because we must have a different index, so therefore only one of us can be `ourName_27_27`
 	//
 	// The underscore prevents colliding e.g. index 1 with 11
-	while (allNodeNames.includes(jsLegal)) jsLegal += `_${allNodeNames.indexOf(nodeName)}`;
+	// Use Set for O(1) lookup and avoid repeated array operations
+	const allNodeNamesSet = new Set(allNodeNames);
+	if (allNodeNamesSet.has(jsLegal)) {
+		const nodeIndex = allNodeNames.indexOf(nodeName);
+		jsLegal = `${jsLegal}_${nodeIndex}`;
+		// In rare case there's still a collision, add suffix until unique
+		let suffix = 1;
+		while (allNodeNamesSet.has(jsLegal)) {
+			jsLegal = jsLegal.substring(0, jsLegal.lastIndexOf('_')) + `_${nodeIndex}_${suffix++}`;
+		}
+	}
 	return jsLegal;
 }
 
@@ -405,7 +415,11 @@ function resolveDuplicates(data: ExpressionMapping[], allNodeNames: string[]) {
 			replacementName = `${convertToUniqueJsDotName(nodeNameInExpression, allNodeNames)}_${replacementName}`;
 		}
 		// This covers all other theoretical cases, like where `${nodeName}_${variable}` might clash with another variable name
-		while (hasKeyAndCollides(key())) replacementName += '_1';
+		// Avoid repeated string concatenation in loop - append suffix incrementally
+		let suffix = 1;
+		while (hasKeyAndCollides(key())) {
+			replacementName = `${mapping.replacementName}_${suffix++}`;
+		}
 
 		triggerArgumentMap.set(key(), {
 			originalExpression,

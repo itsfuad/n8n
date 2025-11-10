@@ -181,30 +181,26 @@ export class SourceControlStatusService {
 			// we need to query for all wf in the DB to hide possible deletions,
 			// when a wf went out of scope locally
 			outOfScopeWF = await this.sourceControlImportService.getAllLocalVersionIdsFromDb();
-			outOfScopeWF = outOfScopeWF.filter(
-				(wf) => !wfLocalVersionIds.some((local) => local.id === wf.id),
-			);
+			// Create a Set for O(1) lookup instead of O(n) with some()
+			const wfLocalIds = new Set(wfLocalVersionIds.map((local) => local.id));
+			outOfScopeWF = outOfScopeWF.filter((wf) => !wfLocalIds.has(wf.id));
 		}
 
-		const wfMissingInLocal = wfRemoteVersionIds
-			.filter((remote) => wfLocalVersionIds.findIndex((local) => local.id === remote.id) === -1)
-			.filter(
-				// If we have out of scope workflows, these are workflows, that are not
-				// visible locally, but exists locally but are available in remote
-				// we skip them and hide them from deletion from the user.
-				(remote) => !outOfScopeWF.some((outOfScope) => outOfScope.id === remote.id),
-			);
+		// Create Maps for O(1) lookups instead of O(n) with findIndex()
+		const wfLocalMap = new Map(wfLocalVersionIds.map((local) => [local.id, local]));
+		const wfRemoteMap = new Map(wfRemoteVersionIds.map((remote) => [remote.id, remote]));
+		const outOfScopeSet = new Set(outOfScopeWF.map((wf) => wf.id));
 
-		const wfMissingInRemote = wfLocalVersionIds.filter(
-			(local) => wfRemoteVersionIds.findIndex((remote) => remote.id === local.id) === -1,
+		const wfMissingInLocal = wfRemoteVersionIds.filter(
+			(remote) => !wfLocalMap.has(remote.id) && !outOfScopeSet.has(remote.id),
 		);
+
+		const wfMissingInRemote = wfLocalVersionIds.filter((local) => !wfRemoteMap.has(local.id));
 
 		const wfModifiedInEither: SourceControlWorkflowVersionId[] = [];
 
 		wfLocalVersionIds.forEach((localWorkflow) => {
-			const remoteWorkflowWithSameId = wfRemoteVersionIds.find(
-				(removeWorkflow) => removeWorkflow.id === localWorkflow.id,
-			);
+			const remoteWorkflowWithSameId = wfRemoteMap.get(localWorkflow.id);
 
 			if (!remoteWorkflowWithSameId) {
 				return;
@@ -297,27 +293,25 @@ export class SourceControlStatusService {
 			await this.sourceControlImportService.getRemoteCredentialsFromFiles(context);
 		const credLocalIds = await this.sourceControlImportService.getLocalCredentialsFromDb(context);
 
-		const credMissingInLocal = credRemoteIds.filter(
-			(remote) => credLocalIds.findIndex((local) => local.id === remote.id) === -1,
-		);
+		// Create Maps for O(1) lookups instead of O(n) with findIndex()
+		const credLocalMap = new Map(credLocalIds.map((local) => [local.id, local]));
+		const credRemoteMap = new Map(credRemoteIds.map((remote) => [remote.id, remote]));
 
-		const credMissingInRemote = credLocalIds.filter(
-			(local) => credRemoteIds.findIndex((remote) => remote.id === local.id) === -1,
-		);
+		const credMissingInLocal = credRemoteIds.filter((remote) => !credLocalMap.has(remote.id));
+
+		const credMissingInRemote = credLocalIds.filter((local) => !credRemoteMap.has(local.id));
 
 		const credModifiedInEither: StatusExportableCredential[] = [];
 		credLocalIds.forEach((local) => {
 			// Compare name, type and owner since those are the synced properties for credentials
-			const mismatchingCreds = credRemoteIds.find((remote) => {
-				return (
-					remote.id === local.id &&
-					(remote.name !== local.name ||
-						remote.type !== local.type ||
-						hasOwnerChanged(remote.ownedBy, local.ownedBy))
-				);
-			});
+			const mismatchingCreds = credRemoteMap.get(local.id);
 
-			if (mismatchingCreds) {
+			if (
+				mismatchingCreds &&
+				(mismatchingCreds.name !== local.name ||
+					mismatchingCreds.type !== local.type ||
+					hasOwnerChanged(mismatchingCreds.ownedBy, local.ownedBy))
+			) {
 				credModifiedInEither.push({
 					...local,
 					name: options?.preferLocalVersion ? local.name : mismatchingCreds.name,
@@ -381,23 +375,30 @@ export class SourceControlStatusService {
 		const varRemoteIds = await this.sourceControlImportService.getRemoteVariablesFromFile();
 		const varLocalIds = await this.sourceControlImportService.getLocalGlobalVariablesFromDb();
 
-		const varMissingInLocal = varRemoteIds.filter(
-			(remote) => varLocalIds.findIndex((local) => local.id === remote.id) === -1,
-		);
+		// Create Maps for O(1) lookups instead of O(n) with findIndex() and find()
+		const varLocalMap = new Map(varLocalIds.map((local) => [local.id, local]));
+		const varRemoteMap = new Map(varRemoteIds.map((remote) => [remote.id, remote]));
+		// Also create key-based maps for checking key conflicts
+		const varLocalKeyMap = new Map(varLocalIds.map((local) => [local.key, local]));
+		const varRemoteKeyMap = new Map(varRemoteIds.map((remote) => [remote.key, remote]));
 
-		const varMissingInRemote = varLocalIds.filter(
-			(local) => varRemoteIds.findIndex((remote) => remote.id === local.id) === -1,
-		);
+		const varMissingInLocal = varRemoteIds.filter((remote) => !varLocalMap.has(remote.id));
+
+		const varMissingInRemote = varLocalIds.filter((local) => !varRemoteMap.has(local.id));
 
 		const varModifiedInEither: ExportableVariable[] = [];
 		varLocalIds.forEach((local) => {
-			const mismatchingIds = varRemoteIds.find(
-				(remote) =>
-					(remote.id === local.id && remote.key !== local.key) ||
-					(remote.id !== local.id && remote.key === local.key),
-			);
-			if (mismatchingIds) {
-				varModifiedInEither.push(options.preferLocalVersion ? local : mismatchingIds);
+			const remoteWithSameId = varRemoteMap.get(local.id);
+			const remoteWithSameKey = varRemoteKeyMap.get(local.key);
+
+			// Check for mismatching: same ID but different key, or different ID but same key
+			if (
+				(remoteWithSameId && remoteWithSameId.key !== local.key) ||
+				(remoteWithSameKey && remoteWithSameKey.id !== local.id)
+			) {
+				varModifiedInEither.push(
+					options.preferLocalVersion ? local : (remoteWithSameId ?? remoteWithSameKey)!,
+				);
 			}
 		});
 
@@ -467,37 +468,36 @@ export class SourceControlStatusService {
 		const tagMappingsLocal =
 			await this.sourceControlImportService.getLocalTagsAndMappingsFromDb(context);
 
-		const tagsMissingInLocal = tagMappingsRemote.tags.filter(
-			(remote) => tagMappingsLocal.tags.findIndex((local) => local.id === remote.id) === -1,
-		);
+		// Create Maps for O(1) lookups for tags
+		const tagsLocalMap = new Map(tagMappingsLocal.tags.map((local) => [local.id, local]));
+		const tagsRemoteMap = new Map(tagMappingsRemote.tags.map((remote) => [remote.id, remote]));
 
-		const tagsMissingInRemote = tagMappingsLocal.tags.filter(
-			(local) => tagMappingsRemote.tags.findIndex((remote) => remote.id === local.id) === -1,
-		);
+		const tagsMissingInLocal = tagMappingsRemote.tags.filter((remote) => !tagsLocalMap.has(remote.id));
+
+		const tagsMissingInRemote = tagMappingsLocal.tags.filter((local) => !tagsRemoteMap.has(local.id));
 
 		const tagsModifiedInEither: TagEntity[] = [];
 		tagMappingsLocal.tags.forEach((local) => {
-			const mismatchingIds = tagMappingsRemote.tags.find(
-				(remote) => remote.id === local.id && remote.name !== local.name,
-			);
-			if (!mismatchingIds) {
-				return;
+			const remoteTag = tagsRemoteMap.get(local.id);
+			if (remoteTag && remoteTag.name !== local.name) {
+				tagsModifiedInEither.push(options.preferLocalVersion ? local : remoteTag);
 			}
-			tagsModifiedInEither.push(options.preferLocalVersion ? local : mismatchingIds);
 		});
 
+		// Create Sets for O(1) lookups for mappings (combining tagId and workflowId as key)
+		const mappingsLocalSet = new Set(
+			tagMappingsLocal.mappings.map((m) => `${m.tagId}:${m.workflowId}`),
+		);
+		const mappingsRemoteSet = new Set(
+			tagMappingsRemote.mappings.map((m) => `${m.tagId}:${m.workflowId}`),
+		);
+
 		const mappingsMissingInLocal = tagMappingsRemote.mappings.filter(
-			(remote) =>
-				tagMappingsLocal.mappings.findIndex(
-					(local) => local.tagId === remote.tagId && local.workflowId === remote.workflowId,
-				) === -1,
+			(remote) => !mappingsLocalSet.has(`${remote.tagId}:${remote.workflowId}`),
 		);
 
 		const mappingsMissingInRemote = tagMappingsLocal.mappings.filter(
-			(local) =>
-				tagMappingsRemote.mappings.findIndex(
-					(remote) => remote.tagId === local.tagId && remote.workflowId === remote.workflowId,
-				) === -1,
+			(local) => !mappingsRemoteSet.has(`${local.tagId}:${local.workflowId}`),
 		);
 
 		tagsMissingInLocal.forEach((item) => {
@@ -565,59 +565,62 @@ export class SourceControlStatusService {
 		const foldersMappingsLocal =
 			await this.sourceControlImportService.getLocalFoldersAndMappingsFromDb(context);
 
+		// Create Maps for O(1) lookups for folders
+		const foldersLocalMap = new Map(
+			foldersMappingsLocal.folders.map((local) => [local.id, local]),
+		);
+		const foldersRemoteMap = new Map(
+			foldersMappingsRemote.folders.map((remote) => [remote.id, remote]),
+		);
+
 		const foldersMissingInLocal = foldersMappingsRemote.folders.filter(
-			(remote) => foldersMappingsLocal.folders.findIndex((local) => local.id === remote.id) === -1,
+			(remote) => !foldersLocalMap.has(remote.id),
 		);
 
 		const foldersMissingInRemote = foldersMappingsLocal.folders.filter(
-			(local) => foldersMappingsRemote.folders.findIndex((remote) => remote.id === local.id) === -1,
+			(local) => !foldersRemoteMap.has(local.id),
 		);
 
 		const allTeamProjects = await this.sourceControlImportService.getLocalTeamProjectsFromDb();
+		const allTeamProjectsMap = new Map(allTeamProjects.map((project) => [project.id, project]));
 
 		const foldersModifiedInEither: ExportableFolder[] = [];
 
 		foldersMappingsLocal.folders.forEach((local) => {
-			const localHomeProject = allTeamProjects.find(
-				(project) => project.id === local.homeProjectId,
-			);
+			const localHomeProject = allTeamProjectsMap.get(local.homeProjectId);
+			const remoteFolder = foldersRemoteMap.get(local.id);
 
-			const mismatchingIds = foldersMappingsRemote.folders.find((remote) => {
-				const remoteHomeProject = allTeamProjects.find(
-					(project) => project.id === remote.homeProjectId,
-				);
-
-				const localOwner = localHomeProject
-					? {
-							type: 'team' as const,
-							projectId: localHomeProject.id,
-							projectName: localHomeProject.name,
-						}
-					: undefined;
-
-				const remoteOwner = remoteHomeProject
-					? {
-							type: 'team' as const,
-							projectId: remoteHomeProject?.id,
-							projectName: remoteHomeProject?.name,
-						}
-					: undefined;
-
-				const ownerChanged = hasOwnerChanged(localOwner, remoteOwner);
-
-				return (
-					remote.id === local.id &&
-					(remote.name !== local.name ||
-						remote.parentFolderId !== local.parentFolderId ||
-						ownerChanged)
-				);
-			});
-
-			if (!mismatchingIds) {
+			if (!remoteFolder) {
 				return;
 			}
 
-			foldersModifiedInEither.push(options.preferLocalVersion ? local : mismatchingIds);
+			const remoteHomeProject = allTeamProjectsMap.get(remoteFolder.homeProjectId);
+
+			const localOwner = localHomeProject
+				? {
+						type: 'team' as const,
+						projectId: localHomeProject.id,
+						projectName: localHomeProject.name,
+					}
+				: undefined;
+
+			const remoteOwner = remoteHomeProject
+				? {
+						type: 'team' as const,
+						projectId: remoteHomeProject.id,
+						projectName: remoteHomeProject.name,
+					}
+				: undefined;
+
+			const ownerChanged = hasOwnerChanged(localOwner, remoteOwner);
+
+			if (
+				remoteFolder.name !== local.name ||
+				remoteFolder.parentFolderId !== local.parentFolderId ||
+				ownerChanged
+			) {
+				foldersModifiedInEither.push(options.preferLocalVersion ? local : remoteFolder);
+			}
 		});
 
 		foldersMissingInLocal.forEach((item) => {
@@ -680,26 +683,26 @@ export class SourceControlStatusService {
 			// we need to query for all projects in the DB to hide possible deletions,
 			// when a project went out of scope locally
 			outOfScopeProjects = await this.sourceControlImportService.getLocalTeamProjectsFromDb();
-			outOfScopeProjects = outOfScopeProjects.filter(
-				(project) => !projectsLocal.some((local) => local.id === project.id),
-			);
+			// Create a Set for O(1) lookup instead of O(n) with some()
+			const projectsLocalIds = new Set(projectsLocal.map((local) => local.id));
+			outOfScopeProjects = outOfScopeProjects.filter((project) => !projectsLocalIds.has(project.id));
 		}
 
-		const projectsMissingInLocal = projectsRemote
-			.filter((remote) => !projectsLocal.some((local) => local.id === remote.id))
-			.filter(
-				// If we have out of scope projects, these are projects that are not
-				// visible locally, but exist locally and are available in remote
-				// we skip them and hide them from deletion from the user.
-				(remote) => !outOfScopeProjects.some((outOfScope) => outOfScope.id === remote.id),
-			);
+		// Create Maps for O(1) lookups
+		const projectsLocalMap = new Map(projectsLocal.map((local) => [local.id, local]));
+		const projectsRemoteMap = new Map(projectsRemote.map((remote) => [remote.id, remote]));
+		const outOfScopeSet = new Set(outOfScopeProjects.map((project) => project.id));
+
+		const projectsMissingInLocal = projectsRemote.filter(
+			(remote) => !projectsLocalMap.has(remote.id) && !outOfScopeSet.has(remote.id),
+		);
 
 		// BACKWARD COMPATIBILITY: When there are no remote projects we can't safely delete local projects
 		// because we don't know if it's the first pull or if all team projects have been removed
 		// As a downside this means that it's not possible to delete all team projects via source control sync
 		const areRemoteProjectsEmpty = projectsRemote.length === 0;
 		let projectsMissingInRemote = projectsLocal.filter(
-			(local) => !projectsRemote.some((remote) => remote.id === local.id),
+			(local) => !projectsRemoteMap.has(local.id),
 		);
 		if (options.direction === 'pull' && areRemoteProjectsEmpty) {
 			projectsMissingInRemote = [];
@@ -708,9 +711,7 @@ export class SourceControlStatusService {
 		const projectsModifiedInEither: ExportableProjectWithFileName[] = [];
 
 		projectsLocal.forEach((localProject) => {
-			const remoteProjectWithSameId = projectsRemote.find(
-				(remoteProject) => remoteProject.id === localProject.id,
-			);
+			const remoteProjectWithSameId = projectsRemoteMap.get(localProject.id);
 
 			if (!remoteProjectWithSameId) {
 				return;
